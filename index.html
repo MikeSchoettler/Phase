@@ -1,0 +1,367 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Phase — paint with video frames</title>
+<meta name="description" content="Paint with video frames. Load any video, then drag on the canvas to stamp its frames along your stroke. Everything stays in your browser." />
+<meta property="og:title" content="Phase" />
+<meta property="og:description" content="Paint with video frames. Everything stays in your browser." />
+<style>
+  :root { color-scheme: dark; }
+  html, body { margin: 0; height: 100%; background: #000; color: #eee;
+    font: 13px/1.4 -apple-system, system-ui, sans-serif; overscroll-behavior: none; }
+  #stage { position: fixed; inset: 0; touch-action: none; cursor: crosshair; display: block; }
+  #ui {
+    position: fixed; top: 12px; left: 12px; z-index: 10;
+    display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+    padding: 10px 12px; background: rgba(20,20,20,.85);
+    -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px);
+    border: 1px solid #2a2a2a; border-radius: 10px; max-width: calc(100vw - 24px);
+  }
+  #ui button, #ui label.btn {
+    background: #1c1c1c; color: #eee; border: 1px solid #333; border-radius: 6px;
+    padding: 6px 10px; cursor: pointer; font: inherit;
+  }
+  #ui button:hover, #ui label.btn:hover { background: #262626; }
+  #ui button:disabled { opacity: .4; cursor: not-allowed; }
+  #ui input[type="file"] { display: none; }
+  #ui .group { display: flex; align-items: center; gap: 6px;
+    padding: 0 8px; border-left: 1px solid #2a2a2a; }
+  #ui .group:first-of-type { border-left: 0; padding-left: 0; }
+  #ui input[type="range"] { width: 110px; }
+  #ui input[type="number"] { width: 56px; background: #111; color: #eee;
+    border: 1px solid #333; border-radius: 4px; padding: 3px 6px; font: inherit; }
+  #status { color: #888; min-width: 120px; }
+  #count { color: #aaa; font-variant-numeric: tabular-nums; }
+  video { display: none; }
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+
+<div id="ui">
+  <label class="btn">
+    Load video
+    <input type="file" id="file" accept="video/*" />
+  </label>
+
+  <div class="group">
+    <span>Every</span>
+    <input type="number" id="stepN" value="5" min="1" max="120" step="1" />
+    <span>frame @</span>
+    <input type="number" id="fps" value="30" min="1" max="120" step="1" />
+    <span>fps</span>
+    <button id="extract" disabled>Extract</button>
+  </div>
+
+  <div class="group">
+    <span>Size</span>
+    <input type="range" id="size" min="20" max="240" value="80" />
+    <span>Density</span>
+    <input type="range" id="density" min="2" max="40" value="14" />
+    <span>Rotate</span>
+    <input type="range" id="rot" min="0" max="45" value="10" />
+  </div>
+
+  <div class="group">
+    <button id="clear">Clear</button>
+    <button id="save">Save PNG</button>
+  </div>
+
+  <div class="group">
+    <span id="status">Load a video to start</span>
+    <span id="count"></span>
+  </div>
+</div>
+
+<video id="vid" playsinline muted preload="auto"></video>
+
+<script>
+(() => {
+  const canvas = document.getElementById('stage');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  const video = document.getElementById('vid');
+
+  const fileInput   = document.getElementById('file');
+  const stepEl      = document.getElementById('stepN');
+  const fpsEl       = document.getElementById('fps');
+  const extractBtn  = document.getElementById('extract');
+  const sizeEl      = document.getElementById('size');
+  const densityEl   = document.getElementById('density');
+  const rotEl       = document.getElementById('rot');
+  const clearBtn    = document.getElementById('clear');
+  const saveBtn     = document.getElementById('save');
+  const statusEl    = document.getElementById('status');
+  const countEl     = document.getElementById('count');
+
+  let frames = [];               // ImageBitmap[] in chronological order
+  let videoURL = null;
+  let strokes = [];              // [{points: [{x,y}]}] in CSS px
+  let active  = null;
+  let drawing = false;
+
+  // deterministic per-stamp jitter (so re-renders are stable)
+  function hash01(n) {
+    n = (n | 0) * 2654435761 >>> 0;
+    n ^= n >>> 16;
+    return (n >>> 0) / 4294967295;
+  }
+
+  // --- canvas sizing ---
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width  = Math.floor(window.innerWidth  * dpr);
+    canvas.height = Math.floor(window.innerHeight * dpr);
+    canvas.style.width  = window.innerWidth  + 'px';
+    canvas.style.height = window.innerHeight + 'px';
+    ctx.imageSmoothingQuality = 'high';
+    render();
+  }
+  window.addEventListener('resize', resize);
+
+  // --- file load ---
+  fileInput.addEventListener('change', e => {
+    const f = e.target.files[0];
+    if (!f) return;
+    if (videoURL) URL.revokeObjectURL(videoURL);
+    videoURL = URL.createObjectURL(f);
+    video.src = videoURL;
+    statusEl.textContent = 'Loading video…';
+    extractBtn.disabled = true;
+
+    video.onloadedmetadata = () => {
+      const fps = parseInt(fpsEl.value, 10) || 30;
+      const step = Math.max(1, parseInt(stepEl.value, 10) || 5);
+      const est = Math.max(1, Math.floor(video.duration * fps / step));
+      statusEl.textContent =
+        `Ready: ${video.duration.toFixed(1)}s, ${video.videoWidth}×${video.videoHeight} · ~${est} frames`;
+      extractBtn.disabled = false;
+    };
+    video.onerror = () => { statusEl.textContent = 'Could not load video'; };
+  });
+
+  // --- frame extraction: every Nth frame, in order ---
+  async function extractFrames() {
+    if (!video.duration || !isFinite(video.duration)) return;
+    extractBtn.disabled = true;
+    fileInput.disabled  = true;
+
+    for (const b of frames) b.close?.();
+    frames = [];
+
+    const fps  = Math.max(1, parseInt(fpsEl.value,  10) || 30);
+    const step = Math.max(1, parseInt(stepEl.value, 10) || 5);
+    const dt   = step / fps;
+    const t0   = Math.min(0.02, video.duration * 0.005);
+    const total = Math.max(1, Math.floor((video.duration - t0) / dt));
+
+    // plain canvas — works in Safari and Chrome without OffscreenCanvas dependency
+    const off  = document.createElement('canvas');
+    off.width  = video.videoWidth;
+    off.height = video.videoHeight;
+    const octx = off.getContext('2d');
+
+    for (let i = 0; i < total; i++) {
+      const t = t0 + i * dt;
+      if (t >= video.duration) break;
+      await seekTo(video, t);
+      octx.drawImage(video, 0, 0, off.width, off.height);
+      frames.push(await createImageBitmap(off));
+
+      statusEl.textContent = `Extracting ${i + 1}/${total}`;
+      if ((i & 7) === 0) await new Promise(r => setTimeout(r, 0));
+    }
+
+    statusEl.textContent = 'Done. Drag on canvas to paint.';
+    countEl.textContent  = `${frames.length} frames`;
+    extractBtn.disabled = false;
+    fileInput.disabled  = false;
+    render();
+  }
+
+  function seekTo(v, t) {
+    return new Promise(resolve => {
+      const onSeeked = () => { v.removeEventListener('seeked', onSeeked); resolve(); };
+      v.addEventListener('seeked', onSeeked);
+      v.currentTime = Math.min(Math.max(t, 0), v.duration);
+    });
+  }
+
+  extractBtn.addEventListener('click', extractFrames);
+
+  // --- render entire scene from strokes ---
+  let renderScheduled = false;
+  function scheduleRender() {
+    if (renderScheduled) return;
+    renderScheduled = true;
+    requestAnimationFrame(() => { renderScheduled = false; render(); });
+  }
+
+  function render() {
+    ctx.fillStyle = '#000';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    if (!frames.length) return;
+
+    const dpr     = canvas.width / window.innerWidth;
+    const baseW   = parseInt(sizeEl.value, 10) * dpr;
+    const minDist = Math.max(2, 200 / parseInt(densityEl.value, 10));
+    const rotMax  = parseInt(rotEl.value, 10) * Math.PI / 180;
+    const shadowBlur = 6 * dpr;
+    const shadowDY   = 2 * dpr;
+
+    let idx = 0;
+
+    for (const stroke of strokes) {
+      const pts = stroke.points;
+      if (!pts.length) continue;
+
+      let last = pts[0];
+      placeStamp(last.x * dpr, last.y * dpr, idx++, baseW, rotMax, shadowBlur, shadowDY);
+
+      for (let i = 1; i < pts.length; i++) {
+        const p  = pts[i];
+        const dx = p.x - last.x, dy = p.y - last.y;
+        const dist = Math.hypot(dx, dy);
+        if (dist < minDist) continue;
+
+        const steps = Math.max(1, Math.floor(dist / minDist));
+        for (let s = 1; s <= steps; s++) {
+          const t = s / steps;
+          placeStamp(
+            (last.x + dx * t) * dpr,
+            (last.y + dy * t) * dpr,
+            idx++, baseW, rotMax, shadowBlur, shadowDY
+          );
+        }
+        last = p;
+      }
+    }
+
+    countEl.textContent = frames.length
+      ? `${frames.length} frames · ${idx} stamps`
+      : '';
+  }
+
+  function placeStamp(cx, cy, idx, baseW, rotMax, shadowBlur, shadowDY) {
+    const bmp   = frames[idx % frames.length];          // sequential
+    const ratio = bmp.height / bmp.width;
+    const w     = baseW * (0.88 + hash01(idx * 7 + 1) * 0.24);
+    const h     = w * ratio;
+    const ang   = (hash01(idx * 13 + 3) * 2 - 1) * rotMax;
+
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.rotate(ang);
+    ctx.shadowColor = 'rgba(0,0,0,.55)';
+    ctx.shadowBlur = shadowBlur;
+    ctx.shadowOffsetY = shadowDY;
+    ctx.drawImage(bmp, -w / 2, -h / 2, w, h);
+    ctx.restore();
+  }
+
+  // --- pointer: capture path only, render derives stamps ---
+  canvas.addEventListener('pointerdown', e => {
+    drawing = true;
+    canvas.setPointerCapture(e.pointerId);
+    active = { points: [{ x: e.clientX, y: e.clientY }] };
+    strokes.push(active);
+    scheduleRender();
+  });
+  canvas.addEventListener('pointermove', e => {
+    if (!drawing || !active) return;
+    active.points.push({ x: e.clientX, y: e.clientY });
+    scheduleRender();
+  });
+  function endStroke() {
+    drawing = false;
+    active = null;
+  }
+  canvas.addEventListener('pointerup',     endStroke);
+  canvas.addEventListener('pointercancel', endStroke);
+
+  // --- sliders re-render existing graphics ---
+  for (const el of [sizeEl, densityEl, rotEl]) {
+    el.addEventListener('input', scheduleRender);
+  }
+
+  clearBtn.addEventListener('click', () => {
+    strokes = [];
+    render();
+  });
+
+  saveBtn.addEventListener('click', () => {
+    if (!frames.length) return;
+
+    // re-render scene into a transparent canvas at the same resolution
+    const out = document.createElement('canvas');
+    out.width  = canvas.width;
+    out.height = canvas.height;
+    const octx = out.getContext('2d');
+    octx.imageSmoothingQuality = 'high';
+
+    const dpr     = canvas.width / window.innerWidth;
+    const baseW   = parseInt(sizeEl.value, 10) * dpr;
+    const minDist = Math.max(2, 200 / parseInt(densityEl.value, 10));
+    const rotMax  = parseInt(rotEl.value, 10) * Math.PI / 180;
+    const shadowBlur = 6 * dpr;
+    const shadowDY   = 2 * dpr;
+
+    let idx = 0;
+    for (const stroke of strokes) {
+      const pts = stroke.points;
+      if (!pts.length) continue;
+
+      let last = pts[0];
+      stampInto(octx, last.x * dpr, last.y * dpr, idx++, baseW, rotMax, shadowBlur, shadowDY);
+
+      for (let i = 1; i < pts.length; i++) {
+        const p  = pts[i];
+        const dx = p.x - last.x, dy = p.y - last.y;
+        const dist = Math.hypot(dx, dy);
+        if (dist < minDist) continue;
+        const steps = Math.max(1, Math.floor(dist / minDist));
+        for (let s = 1; s <= steps; s++) {
+          const t = s / steps;
+          stampInto(
+            octx,
+            (last.x + dx * t) * dpr,
+            (last.y + dy * t) * dpr,
+            idx++, baseW, rotMax, shadowBlur, shadowDY
+          );
+        }
+        last = p;
+      }
+    }
+
+    out.toBlob(b => {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(b);
+      a.download = 'frame-paint.png';
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    }, 'image/png');
+  });
+
+  function stampInto(c, cx, cy, idx, baseW, rotMax, shadowBlur, shadowDY) {
+    const bmp   = frames[idx % frames.length];
+    const ratio = bmp.height / bmp.width;
+    const w     = baseW * (0.88 + hash01(idx * 7 + 1) * 0.24);
+    const h     = w * ratio;
+    const ang   = (hash01(idx * 13 + 3) * 2 - 1) * rotMax;
+
+    c.save();
+    c.translate(cx, cy);
+    c.rotate(ang);
+    c.shadowColor = 'rgba(0,0,0,.55)';
+    c.shadowBlur = shadowBlur;
+    c.shadowOffsetY = shadowDY;
+    c.drawImage(bmp, -w / 2, -h / 2, w, h);
+    c.restore();
+  }
+
+  resize();
+})();
+</script>
+</body>
+</html>
